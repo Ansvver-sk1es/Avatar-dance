@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Avatar Dance Workout</title>
+<style>
+:root{--bg:#24163f;--panel:#33225a;--ink:#fff6fb;--hot:#ff5c9d;--go:#5cf2c2}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font-family:system-ui,"Leelawadee UI",sans-serif}
+header{display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between}
+h1{margin:0;font-size:1.4rem}
+#time{font-size:3rem;font-weight:800;color:var(--go);font-variant-numeric:tabular-nums}
+.screens{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin:12px 0}
+.screen{background:var(--panel);border-radius:14px;padding:10px}
+.screen h2{margin:0 0 8px;font-size:1rem}
+.view{position:relative;aspect-ratio:4/3;background:#000;border-radius:8px;overflow:hidden}
+.view video,.view canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.mirror{transform:scaleX(-1)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,select,label.btn{font:inherit;padding:9px 16px;border:0;border-radius:8px;background:var(--ink);color:var(--bg);cursor:pointer}
+button.main{background:var(--hot);color:#fff}
+.timer{justify-content:center;margin-top:14px}
+#msg{min-height:1.4em}
+</style>
+</head>
+<body>
+<header><h1>Avatar Dance Workout</h1></header>
+<div class="bar">
+  <button id="cam" class="main">เปิดกล้อง</button>
+  <label class="btn">ใช้คลิปวิดีโอ<input id="file" type="file" accept="video/*" hidden></label>
+  <select id="kind"><option value="male">อวตารชาย</option><option value="female">อวตารหญิง</option><option value="vrm" disabled>อวตารจากไฟล์</option></select>
+  <label class="btn">นำเข้าอวตาร (vrm, glb, gltf, usdz)<input id="vrmFile" type="file" accept=".blend,.vrm,.glb,.gltf,.usdz,.bin,.png,.jpg,.jpeg" multiple hidden></label>
+  <button id="rec">อัดคลิปอวตาร</button>
+  <button id="pop">แยกจออวตาร</button>
+</div>
+<p id="msg">กำลังโหลดโมเดลตรวจจับท่าทาง…</p>
+<details id="map" hidden><summary>จับคู่กระดูกเอง (ซ้าย/ขวา คือของตัวโมเดล)</summary>
+  <div id="rows" class="bar"></div><p><button id="apply">ใช้การจับคู่นี้</button></p></details>
+<div class="screens">
+  <section class="screen"><h2>ภาพจากกล้อง</h2>
+    <div class="view" id="camView"><video id="video" playsinline muted></video><canvas id="skel"></canvas></div></section>
+  <section class="screen"><h2>อวตาร</h2>
+    <div class="view"><canvas id="stage"></canvas></div></section>
+</div>
+<div class="bar timer"><div id="time">00:00.0</div>
+  <button id="start" class="main">เริ่มจับเวลา</button><button id="stop">หยุดเวลา</button><button id="reset">รีเซ็ต</button></div>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from "three";
+import {GLTFLoader} from "three/addons/loaders/GLTFLoader.js";
+import {DRACOLoader} from "three/addons/loaders/DRACOLoader.js";
+import {USDZLoader} from "three/addons/loaders/USDZLoader.js";
+import {VRMLoaderPlugin,VRMUtils} from "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.1.0/lib/three-vrm.module.js";
+import {PoseLandmarker,FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $=id=>document.getElementById(id), video=$("video"), skel=$("skel"), ctx=skel.getContext("2d");
+const say=t=>$("msg").textContent=t;
+
+// ---------- ฉากและอวตาร ----------
+const renderer=new THREE.WebGLRenderer({canvas:$("stage"),antialias:true});
+renderer.setSize(960,720,false);
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x3b2a6b);
+const camera=new THREE.PerspectiveCamera(40,4/3,.1,50);
+camera.position.set(0,1.05,3.2); camera.lookAt(0,.9,0);
+scene.add(new THREE.HemisphereLight(0xffffff,0x554477,2.2));
+const sun=new THREE.DirectionalLight(0xffffff,1.2); sun.position.set(1,2,3); scene.add(sun);
+const floor=new THREE.Mesh(new THREE.CircleGeometry(1.1,48),new THREE.MeshStandardMaterial({color:0xff5c9d}));
+floor.rotation.x=-Math.PI/2; scene.add(floor);
+
+const mat=c=>new THREE.MeshStandardMaterial({color:c,roughness:.7});
+const skin=mat(0xf2c29b), shirt=mat(0x5cf2c2), pants=mat(0x2b3a8f), shoe=mat(0xffffff), hair=mat(0x3a2018), eye=mat(0x111111);
+const toy=new THREE.Group(); scene.add(toy);
+const ball=(r,m,parent=toy)=>{const b=new THREE.Mesh(new THREE.SphereGeometry(r,24,16),m);parent.add(b);return b};
+const limb=(a,b,r1,r2,m)=>{
+  const mesh=new THREE.Mesh(new THREE.CylinderGeometry(r2,r1,1,20),m); toy.add(mesh);
+  return {a,b,mesh,j1:ball(r1,m),j2:ball(r2,m)};
+};
+const limbs=[
+  limb(11,13,.065,.05,shirt),limb(13,15,.048,.035,skin),
+  limb(12,14,.065,.05,shirt),limb(14,16,.048,.035,skin),
+  limb(23,25,.095,.065,pants),limb(25,27,.063,.045,pants),
+  limb(24,26,.095,.065,pants),limb(26,28,.063,.045,pants)
+];
+const torso=new THREE.Mesh(new THREE.CylinderGeometry(.17,.13,1,24),shirt); toy.add(torso);
+const hips=ball(.13,pants), neck=ball(.055,skin);
+const hands=[ball(.05,skin),ball(.05,skin)], feet=[ball(.065,shoe),ball(.065,shoe)];
+const head=new THREE.Group(); toy.add(head);
+ball(.13,skin,head);
+const cap=ball(.14,hair,head); cap.position.set(0,.035,-.025);
+for(const x of [-.045,.045]) ball(.018,eye,head).position.set(x,0,.125);
+const mouth=ball(.03,mat(0xc0405a),head); mouth.position.set(0,-.055,.115); mouth.scale.set(1.2,.35,.5);
+
+const backHair=ball(.12,hair,head); backHair.position.set(0,-.08,-.075); backHair.scale.set(1.25,1.8,.65);
+const skirt=new THREE.Mesh(new THREE.CylinderGeometry(.13,.25,.28,24),mat(0xb455d9)); toy.add(skirt);
+let kind="male", custom=null, vrm=null, rest0={};
+function setAvatar(k){
+  kind=k; $("kind").value=k;
+  const f=k==="female";
+  toy.visible=k!=="vrm"; if(vrm) vrm.scene.visible=k==="vrm"; if(custom) custom.holder.visible=k==="vrm";
+  backHair.visible=skirt.visible=f;
+  shirt.color.set(f?0xff8fc7:0x3b82f6); pants.color.set(f?0x5b3a7e:0x222a44);
+  torso.scale.x=f?.88:1.15;
+}
+
+// ท่ายืนเริ่มต้น
+const P=Array.from({length:33},()=>new THREE.Vector3(0,1.5,0));
+const rest={11:[.2,1.4],12:[-.2,1.4],13:[.32,1.15],14:[-.32,1.15],15:[.38,.9],16:[-.38,.9],23:[.1,.9],24:[-.1,.9],25:[.12,.5],26:[-.12,.5],27:[.13,.08],28:[-.13,.08],0:[0,1.62],7:[.08,1.62],8:[-.08,1.62]};
+for(const k in rest) P[k].set(rest[k][0],rest[k][1],0);
+
+const up=new THREE.Vector3(0,1,0);
+const mid=(a,b)=>P[a].clone().add(P[b]).multiplyScalar(.5);
+function stretch(mesh,a,b){
+  const d=b.clone().sub(a);
+  mesh.position.copy(a).addScaledVector(d,.5);
+  mesh.scale.y=d.length();
+  mesh.quaternion.setFromUnitVectors(up,d.normalize());
+}
+function drawAvatar(){
+  for(const l of limbs){stretch(l.mesh,P[l.a],P[l.b]); l.j1.position.copy(P[l.a]); l.j2.position.copy(P[l.b]);}
+  const s=mid(11,12), h=mid(23,24);
+  stretch(torso,h,s);
+  // หมุนลำตัวตามแนวไหล่
+  const across=P[11].clone().sub(P[12]);
+  const y=s.clone().sub(h).normalize();
+  const x=across.addScaledVector(y,-across.dot(y)).normalize();
+  if(x.x<0) x.negate();
+  const z=x.clone().cross(y);
+  torso.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x,y,z));
+  torso.scale.z=.65;
+  skirt.position.copy(h); skirt.position.y-=.08;
+  hips.position.copy(h);
+  head.position.copy(mid(7,8)); head.position.y+=.03;
+  const ears=P[7].clone().sub(P[8]); if(ears.x<0) ears.negate();
+  head.rotation.set(0,Math.atan2(-ears.z,ears.x),Math.atan2(ears.y,ears.x));
+  neck.position.copy(s).lerp(head.position,.4);
+  hands[0].position.copy(P[15]); hands[1].position.copy(P[16]);
+  feet[0].position.copy(P[27]); feet[1].position.copy(P[28]);
+  if(kind==="vrm"&&vrm) poseVRM(torso.quaternion,h,ears);
+  if(kind==="vrm"&&custom) poseCustom(torso.quaternion,h,ears);
+  vrm?.update(clock.getDelta());
+  renderer.render(scene,camera);
+}
+
+// ---------- อวตารจากไฟล์ VRM ----------
+const clock=new THREE.Clock();
+const bone=n=>vrm.humanoid.getNormalizedBoneNode(n);
+const chains=[["UpperArm","LowerArm","Hand",11,13,15,true],["UpperLeg","LowerLeg","Foot",23,25,27,false]];
+function poseVRM(torsoQ,hipPos,ears){
+  const sq=vrm.scene.quaternion, inv=sq.clone().invert();
+  const local=v=>v.clone().applyQuaternion(inv).normalize();
+  const tq=inv.clone().multiply(torsoQ).multiply(sq);
+  bone("spine").quaternion.copy(tq);
+  const axis=new THREE.Vector3(1,0,0);
+  const hq=new THREE.Quaternion().setFromUnitVectors(local(axis),local(ears));
+  bone("head").quaternion.copy(tq.clone().invert().multiply(hq));
+  for(const side of ["left","right"]){
+    // กล้องสดเป็นกระจก จึงสลับซ้ายขวา
+    const other=(side==="left")===isClip?0:1;
+    for(const [u,l,e,a,b,c,onTorso] of chains){
+      const q1=new THREE.Quaternion().setFromUnitVectors(rest0[side+u],local(P[b+other].clone().sub(P[a+other])));
+      const q2=new THREE.Quaternion().setFromUnitVectors(rest0[side+l],local(P[c+other].clone().sub(P[b+other])));
+      const parent=onTorso?tq.clone():new THREE.Quaternion();
+      bone(side+u).quaternion.copy(parent.invert().multiply(q1));
+      bone(side+l).quaternion.copy(q1.clone().invert().multiply(q2));
+    }
+  }
+  vrm.scene.position.copy(hipPos).sub(rest0.hips.clone().applyQuaternion(sq));
+}
+// ---------- โมเดลเกม glb / gltf / usdz ----------
+const NAMES={hips:["hips","pelvis"],spine:["spine","spine1"],head:["head"]};
+for(const [S,c] of [["left","l"],["right","r"]]){
+  NAMES[S+"UpperArm"]=[S+"arm",S+"upperarm","upperarm"+c,c+"upperarm"];
+  NAMES[S+"LowerArm"]=[S+"forearm",S+"lowerarm","lowerarm"+c,"forearm"+c,c+"lowerarm",c+"forearm"];
+  NAMES[S+"Hand"]=[S+"hand","hand"+c,c+"hand"];
+  NAMES[S+"UpperLeg"]=[S+"upleg",S+"upperleg","thigh"+c,"upperleg"+c,c+"thigh",c+"upperleg"];
+  NAMES[S+"LowerLeg"]=[S+"leg",S+"lowerleg","calf"+c,"shin"+c,"lowerleg"+c,c+"calf",c+"lowerleg"];
+  NAMES[S+"Foot"]=[S+"foot","foot"+c,c+"foot"];
+}
+const clean=n=>n.toLowerCase().replace(/_\d+$/,"").replace(/[^a-z0-9]/g,"").replace(/^(mixamorig\d*|jbipc?|bip\d+|def)/,"");
+const wpos=o=>o.getWorldPosition(new THREE.Vector3());
+const align=(a,b)=>new THREE.Quaternion().setFromUnitVectors(a,b.clone().normalize());
+
+// auto-rig: สร้างกระดูกให้โมเดลคนที่ยืนตรง กางแขน (T หรือ A pose)
+function autoRig(model){
+  model.updateMatrixWorld(true);
+  const meshes=[]; let skinned=false;
+  model.traverse(o=>{if(o.isMesh){meshes.push(o); if(o.isSkinnedMesh) skinned=true;}});
+  if(skinned||!meshes.length) return model;
+  const geos=meshes.map(m=>{
+    const g=m.geometry.clone(), a=g.attributes.position, xyz=[];
+    for(let i=0;i<a.count;i++) xyz.push(a.getX(i),a.getY(i),a.getZ(i));
+    g.setAttribute("position",new THREE.Float32BufferAttribute(xyz,3));
+    return g.applyMatrix4(m.matrixWorld);
+  });
+  const box=new THREE.Box3();
+  for(const g of geos){g.computeBoundingBox(); box.union(g.boundingBox);}
+  const H=box.max.y-box.min.y, c=box.getCenter(new THREE.Vector3());
+  const at=(x,y,z=c.z)=>new THREE.Vector3(c.x+x*H,box.min.y+y*H,z);
+  // หาปลายมือจากจุดที่กว้างที่สุดของแต่ละข้าง
+  const tip=sign=>{
+    let max=0; const v=new THREE.Vector3(), sum=new THREE.Vector3(); let n=0;
+    const each=fn=>geos.forEach(g=>{const a=g.attributes.position; for(let i=0;i<a.count;i++) fn(v.fromBufferAttribute(a,i));});
+    each(p=>{max=Math.max(max,(p.x-c.x)*sign);});
+    each(p=>{if((p.x-c.x)*sign>max*.95){sum.add(p); n++;}});
+    return sum.divideScalar(n);
+  };
+  const bones=[], segs=[], root=new THREE.Group();
+  const add=(name,parent,pos,end,r,side=0)=>{
+    const b=new THREE.Bone(); b.name=name; b.userData.p=pos;
+    b.position.copy(pos); if(parent.isBone) b.position.sub(parent.userData.p);
+    parent.add(b); bones.push(b);
+    if(end) segs.push({i:bones.length-1,line:new THREE.Line3(pos,end),r:r*H,side});
+    return b;
+  };
+  const hips=add("hips",root,at(0,.5),at(0,.56),.1);
+  const spine=add("spine",hips,at(0,.57),at(0,.82),.1);
+  add("head",spine,at(0,.85),at(0,.97),.09);
+  for(const [S,k] of [["left",1],["right",-1]]){
+    const sh=at(k*.11,.8), hand=tip(k), el=sh.clone().lerp(hand,.47), wr=sh.clone().lerp(hand,.87);
+    const ua=add(S+"UpperArm",spine,sh,el,.04,k);
+    const la=add(S+"LowerArm",ua,el,hand,.035,k);
+    add(S+"Hand",la,wr);
+    const hp=at(k*.055,.49), knee=at(k*.06,.27), ankle=at(k*.06,.05);
+    const ul=add(S+"UpperLeg",hips,hp,knee,.06,k);
+    const ll=add(S+"LowerLeg",ul,knee,ankle,.045,k);
+    add(S+"Foot",ll,ankle);
+  }
+  root.updateMatrixWorld(true);
+  const skeleton=new THREE.Skeleton(bones), q=new THREE.Vector3(), v=new THREE.Vector3();
+  meshes.forEach((m,n)=>{
+    const g=geos[n], a=g.attributes.position, idx=[], wt=[];
+    for(let i=0;i<a.count;i++){
+      v.fromBufferAttribute(a,i);
+      // ให้น้ำหนักกับกระดูก 2 ท่อนที่ใกล้ที่สุด
+      const [x,y]=segs.filter(s=>s.side*(v.x-c.x)>=0)
+        .map(s=>({i:s.i,d:s.line.closestPointToPoint(v,true,q).distanceTo(v)/s.r}))
+        .sort((p,r)=>p.d-r.d);
+      const w1=1/(x.d**6+1e-6), w2=1/(y.d**6+1e-6);
+      idx.push(x.i,y.i,0,0); wt.push(w1/(w1+w2),w2/(w1+w2),0,0);
+    }
+    g.setAttribute("skinIndex",new THREE.Uint16BufferAttribute(idx,4));
+    g.setAttribute("skinWeight",new THREE.Float32BufferAttribute(wt,4));
+    const sm=new THREE.SkinnedMesh(g,m.material); root.add(sm); sm.bind(skeleton,new THREE.Matrix4());
+  });
+  return root;
+}
+// หากระดูกจากตำแหน่ง ใช้เมื่ออ่านชื่อกระดูกไม่ได้
+function autoMap(model){
+  model.updateMatrixWorld(true);
+  const weight=new Map(), pts=[], box=new THREE.Box3(), v=new THREE.Vector3();
+  model.traverse(m=>{
+    if(!m.isSkinnedMesh) return;
+    const {position,skinIndex,skinWeight}=m.geometry.attributes;
+    for(let i=0;i<position.count;i++){
+      m.getVertexPosition(i,v).applyMatrix4(m.matrixWorld); pts.push(v.clone()); box.expandByPoint(v);
+      for(let j=0;j<4;j++){
+        const b=m.skeleton.bones[skinIndex.getComponent(i,j)], w=skinWeight.getComponent(i,j);
+        if(b&&w>0) weight.set(b,(weight.get(b)||0)+w);
+      }
+    }
+  });
+  if(!pts.length) return {};
+  const H=box.max.y-box.min.y, c=box.getCenter(new THREE.Vector3());
+  const at=(x,y)=>new THREE.Vector3(c.x+x*H,box.min.y+y*H,c.z);
+  const used=[...weight.keys()].filter(b=>weight.get(b)>pts.length*.001);
+  const near=(list,t)=>list.reduce((best,b)=>!best||wpos(b).distanceTo(t)<wpos(best).distanceTo(t)?b:best,null);
+  const above=b=>{const a=[]; for(let o=b?.parent;o?.isBone;o=o.parent) a.push(o); return a;};
+  const map={};
+  for(const [S,k] of [["left",1],["right",-1]]){
+    let max=0; for(const p of pts) max=Math.max(max,(p.x-c.x)*k);
+    const tip=new THREE.Vector3(); let n=0;
+    for(const p of pts) if((p.x-c.x)*k>max*.95){tip.add(p); n++;}
+    tip.divideScalar(n);
+    const sh=at(k*.11,.8), side=used.filter(b=>(wpos(b).x-c.x)*k>0);
+    // เริ่มจากข้อมือและข้อเท้า แล้วไล่ขึ้นไปตามกระดูกแม่
+    for(const [u,l,e,end,midT,top] of [
+      ["UpperArm","LowerArm","Hand",sh.clone().lerp(tip,.87),sh.clone().lerp(tip,.47),sh],
+      ["UpperLeg","LowerLeg","Foot",at(k*.06,.05),at(k*.06,.27),at(k*.055,.49)]]){
+      map[S+e]=near(side,end);
+      map[S+l]=near(above(map[S+e]),midT);
+      map[S+u]=near(above(map[S+l]),top);
+    }
+  }
+  const right=above(map.rightUpperArm);
+  map.spine=above(map.leftUpperArm).find(b=>right.includes(b));
+  map.head=near(used.filter(b=>above(b).includes(map.spine)),at(0,.88));
+  for(const k in map) if(!map[k]) delete map[k];
+  return map;
+}
+// โมเดลที่ชื่อกระดูกเสีย: จับคู่จากเลขท้ายชื่อ
+const PRESET={spine:246,head:168,
+  leftUpperArm:199,leftLowerArm:191,leftHand:190,leftUpperLeg:118,leftLowerLeg:117,leftFoot:116,
+  rightUpperArm:227,rightLowerArm:226,rightHand:206,rightUpperLeg:122,rightLowerLeg:121,rightFoot:120};
+function presetMap(model){
+  const map={};
+  model.traverse(o=>{
+    if(!o.isBone||!o.name.includes("\uFFFD")) return;
+    const n=+o.name.split("_").pop();
+    for(const k in PRESET) if(PRESET[k]===n) map[k]=o;
+  });
+  return Object.keys(map).length>=12?map:null;
+}
+function setupCustom(model,map){
+  map??=presetMap(model)??undefined;
+  const holder=new THREE.Group(); holder.add(model);
+  let meshes=0; const found={...map};
+  model.traverse(o=>{
+    if(o.isMesh){meshes++; o.frustumCulled=false;}
+    const n=clean(o.name);
+    if(!map) for(const k in NAMES) if(!found[k]&&NAMES[k].includes(n)) found[k]=o;
+  });
+  if(!meshes) throw new Error("ไม่พบโมเดลในไฟล์");
+  if(!map&&!chains.every(([u,l])=>["left","right"].every(S=>found[S+u]&&found[S+l]))){
+    for(const k in found) delete found[k];
+    Object.assign(found,autoMap(model));
+  }
+  const rigged=chains.every(([u,l])=>["left","right"].every(S=>found[S+u]&&found[S+l]));
+  const saved=[]; model.traverse(o=>saved.push([o,o.quaternion.clone()]));
+  holder.updateMatrixWorld(true);
+  if(rigged&&wpos(found.leftUpperArm).x<wpos(found.rightUpperArm).x) holder.rotation.y=Math.PI;
+  holder.updateMatrixWorld(true);
+  // ปรับให้สูง 1.7 หน่วย โดยวัดจากกระดูกถ้ามี
+  const box=new THREE.Box3().setFromObject(model);
+  const height=rigged&&found.head&&found.leftFoot?(wpos(found.head).y-wpos(found.leftFoot).y)*1.15:box.max.y-box.min.y;
+  holder.scale.setScalar(1.7/height); holder.updateMatrixWorld(true);
+  const rest={};
+  if(rigged){
+    for(const k in found) rest[k]={q:found[k].getWorldQuaternion(new THREE.Quaternion())};
+    for(const S of ["left","right"]) for(const [u,l,e] of chains){
+      rest[S+u].dir=wpos(found[S+l]).sub(wpos(found[S+u])).normalize();
+      const end=found[S+e]??found[S+l].children[0];
+      rest[S+l].dir=end?wpos(end).sub(wpos(found[S+l])).normalize():rest[S+u].dir.clone();
+    }
+  }
+  const fit=new THREE.Box3().setFromObject(holder);
+  const hipsAt=rigged?(found.hips?wpos(found.hips):wpos(found.leftUpperLeg).add(wpos(found.rightUpperLeg)).multiplyScalar(.5)):new THREE.Vector3((fit.min.x+fit.max.x)/2,fit.min.y+.85,(fit.min.z+fit.max.z)/2);
+  return {holder,model,saved,found,rest,rigged,hipsAt};
+}
+function setWorld(o,q){
+  o.quaternion.copy(o.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(q));
+}
+function poseCustom(torsoQ,hipPos,ears){
+  const {holder,found,rest,rigged,hipsAt}=custom;
+  holder.position.copy(hipPos).sub(hipsAt);
+  if(!rigged) return;
+  const turn=(k,q)=>{if(found[k]) setWorld(found[k],q.multiply(rest[k].q));};
+  turn("spine",torsoQ.clone());
+  turn("head",align(new THREE.Vector3(1,0,0),ears));
+  for(const S of ["left","right"]){
+    const o=(S==="left")===isClip?0:1;
+    for(const [u,l,e,a,b,c] of chains){
+      turn(S+u,align(rest[S+u].dir,P[b+o].clone().sub(P[a+o])));
+      turn(S+l,align(rest[S+l].dir,P[c+o].clone().sub(P[b+o])));
+    }
+  }
+}
+
+const LABEL={hips:"สะโพก",spine:"ลำตัว",head:"หัว"};
+for(const [S,t] of [["left","ซ้าย"],["right","ขวา"]])
+  for(const [k,n] of [["UpperArm","ต้นแขน"],["LowerArm","ปลายแขน"],["Hand","มือ"],["UpperLeg","ต้นขา"],["LowerLeg","หน้าแข้ง"],["Foot","เท้า"]]) LABEL[S+k]=n+t;
+function showMap(){
+  $("map").hidden=!custom; if(!custom) return;
+  const list=[]; custom.model.traverse(o=>{if(o.isBone) list.push(o);});
+  if(!list.length){$("map").hidden=true; return;}
+  $("rows").replaceChildren(...Object.entries(LABEL).map(([k,text])=>{
+    const label=document.createElement("label"), sel=document.createElement("select");
+    sel.dataset.role=k; sel.add(new Option("ไม่ใช้",""));
+    for(const b of list) sel.add(new Option(b.name.includes("\uFFFD")?"กระดูก "+(list.indexOf(b)+1):b.name,b.uuid,false,custom.found[k]===b));
+    label.append(text+" ",sel); return label;
+  }));
+  $("map").open=!custom.rigged;
+}
+$("apply").onclick=()=>{
+  const {model,saved,holder}=custom, map={};
+  for(const [o,q] of saved) o.quaternion.copy(q);
+  for(const sel of $("rows").querySelectorAll("select"))
+    if(sel.value) map[sel.dataset.role]=model.getObjectByProperty("uuid",sel.value);
+  scene.remove(holder); holder.remove(model);
+  custom=setupCustom(model,map); scene.add(custom.holder); setAvatar("vrm"); showMap();
+  say(custom.rigged?"จับคู่แล้ว ลองขยับดู":"ต้องเลือกต้นแขน ปลายแขน ต้นขา และหน้าแข้ง ให้ครบทั้งสองข้าง");
+};
+
+$("vrmFile").onchange=async e=>{
+  const files=[...e.target.files];
+  const f=files.find(x=>/\.(vrm|glb|gltf|usdz)$/i.test(x.name));
+  if(!f){
+    e.target.value="";
+    return say(files.some(x=>/\.blend$/i.test(x.name))?"ไฟล์ .blend เปิดบนเว็บไม่ได้ ให้เปิดใน Blender แล้วเลือก File > Export > glTF 2.0 (.glb) จากนั้นนำเข้าไฟล์ .glb":"ไม่พบไฟล์โมเดล");
+  }
+  say("กำลังโหลดอวตาร…");
+  try{
+    const urls=Object.fromEntries(files.map(x=>[x.name,URL.createObjectURL(x)]));
+    let model, nextVrm;
+    if(/usdz$/i.test(f.name)) model=await new USDZLoader().loadAsync(urls[f.name]);
+    else{
+      // .gltf อ้างถึงไฟล์ .bin และรูป จึงต้องเลือกมาพร้อมกัน
+      const manager=new THREE.LoadingManager();
+      manager.setURLModifier(u=>urls[decodeURIComponent(u.split("/").pop())]??u);
+      const loader=new GLTFLoader(manager);
+      loader.setDRACOLoader(new DRACOLoader().setDecoderPath("https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/libs/draco/"));
+      loader.register(parser=>new VRMLoaderPlugin(parser));
+      const g=await loader.loadAsync(urls[f.name]);
+      nextVrm=g.userData.vrm; model=g.scene;
+    }
+    const nextCustom=nextVrm?null:setupCustom(autoRig(model));
+    if(vrm){scene.remove(vrm.scene); VRMUtils.deepDispose(vrm.scene); vrm=null;}
+    if(custom){scene.remove(custom.holder); VRMUtils.deepDispose(custom.holder); custom=null;}
+    if(nextVrm){
+      vrm=nextVrm; VRMUtils.rotateVRM0(vrm); scene.add(vrm.scene); vrm.scene.updateMatrixWorld(true);
+      const at=n=>vrm.scene.worldToLocal(wpos(bone(n)));
+      rest0={hips:at("hips")};
+      for(const side of ["left","right"]) for(const [u,l,end] of chains){
+        rest0[side+u]=at(side+l).sub(at(side+u)).normalize();
+        rest0[side+l]=at(side+end).sub(at(side+l)).normalize();
+      }
+    } else {custom=nextCustom; scene.add(custom.holder);}
+    $("kind").options[2].disabled=false; setAvatar("vrm"); showMap();
+    say(custom&&!custom.rigged?"โหลดได้ แต่ไม่พบกระดูกที่รู้จัก ให้จับคู่กระดูกเองในช่องด้านบนจอ":"ใช้อวตาร: "+f.name);
+  }catch(err){console.error(err); say("เปิดไฟล์ไม่ได้: "+err.message);}
+  e.target.value="";
+};
+$("kind").onchange=e=>setAvatar(e.target.value);
+setAvatar("male");
+
+// ---------- ตรวจจับท่าทาง ----------
+let landmarker, isClip=false, lastT=-1;
+
+function applyPose(img,world){
+  const sign=isClip?1:-1; // กล้องสด = กระจก
+  const low=Math.max(world[27].y,world[28].y);
+  const shift=(img[23].x+img[24].x)/2-.5;
+  world.forEach((p,i)=>{
+    P[i].lerp(new THREE.Vector3(sign*(p.x+shift*1.5),low-p.y+.07,-p.z),.5);
+  });
+}
+function drawSkeleton(img){
+  ctx.clearRect(0,0,skel.width,skel.height);
+  ctx.strokeStyle="#5cf2c2"; ctx.fillStyle="#ff5c9d"; ctx.lineWidth=4;
+  const X=p=>p.x*skel.width, Y=p=>p.y*skel.height;
+  for(const c of PoseLandmarker.POSE_CONNECTIONS){
+    ctx.beginPath(); ctx.moveTo(X(img[c.start]),Y(img[c.start])); ctx.lineTo(X(img[c.end]),Y(img[c.end])); ctx.stroke();
+  }
+  for(const p of img){ctx.beginPath(); ctx.arc(X(p),Y(p),5,0,7); ctx.fill();}
+}
+function loop(){
+  requestAnimationFrame(loop);
+  if(landmarker&&video.readyState>=2&&video.currentTime!==lastT){
+    lastT=video.currentTime;
+    const r=landmarker.detectForVideo(video,performance.now());
+    if(r.landmarks[0]){
+      drawSkeleton(r.landmarks[0]);
+      applyPose(r.landmarks[0],r.worldLandmarks[0]);
+    } else ctx.clearRect(0,0,skel.width,skel.height);
+  }
+  drawAvatar();
+}
+loop();
+
+// ---------- กล้องและคลิป ----------
+video.onloadedmetadata=()=>{skel.width=video.videoWidth; skel.height=video.videoHeight;};
+function stopCam(){video.srcObject?.getTracks().forEach(t=>t.stop()); video.srcObject=null;}
+$("cam").onclick=async()=>{
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480}});
+    stopCam(); video.removeAttribute("src"); isClip=false;
+    video.srcObject=s; $("camView").classList.add("mirror"); await video.play();
+    say("ถอยให้เห็นเต็มตัวตั้งแต่หัวถึงเท้า");
+  }catch(e){say("เปิดกล้องไม่ได้ ตรวจสอบว่าอนุญาตกล้องแล้ว และไม่มีโปรแกรมอื่นใช้อยู่");}
+};
+$("file").onchange=e=>{
+  const f=e.target.files[0]; if(!f) return;
+  stopCam(); isClip=true; $("camView").classList.remove("mirror");
+  video.src=URL.createObjectURL(f); video.loop=true; video.play();
+  say("กำลังใช้คลิป: "+f.name);
+};
+
+// ---------- จับเวลา ----------
+let total=0, since=null;
+function show(){
+  const t=Math.floor((total+(since===null?0:performance.now()-since))/100);
+  $("time").textContent=String(t/600|0).padStart(2,"0")+":"+String((t/10|0)%60).padStart(2,"0")+"."+t%10;
+}
+$("start").onclick=()=>{since??=performance.now();};
+$("stop").onclick=()=>{if(since!==null){total+=performance.now()-since; since=null; show();}};
+$("reset").onclick=()=>{total=0; since=null; show();};
+setInterval(show,100);
+
+// ---------- อัดคลิป และแยกจอ ----------
+let recorder;
+$("rec").onclick=()=>{
+  if(recorder?.state==="recording"){recorder.stop(); $("rec").textContent="อัดคลิปอวตาร"; return;}
+  const parts=[];
+  recorder=new MediaRecorder($("stage").captureStream(30),{mimeType:"video/webm"});
+  recorder.ondataavailable=e=>parts.push(e.data);
+  recorder.onstop=()=>{
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(new Blob(parts,{type:"video/webm"}));
+    a.download="avatar_dance.webm"; a.click();
+  };
+  recorder.start(); $("rec").textContent="หยุดอัดและบันทึก";
+};
+$("pop").onclick=()=>{
+  const w=window.open("","avatar","width=960,height=720");
+  if(!w) return say("เบราว์เซอร์บล็อกหน้าต่างใหม่ ให้อนุญาต pop-up ก่อน");
+  w.document.body.style.cssText="margin:0;background:#000";
+  w.document.body.innerHTML='<video autoplay muted playsinline style="width:100vw;height:100vh;object-fit:contain"></video>';
+  const v=w.document.querySelector("video"); v.srcObject=$("stage").captureStream(30); v.play();
+};
+
+try{
+  const files=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  landmarker=await PoseLandmarker.createFromOptions(files,{
+    baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"},
+    runningMode:"VIDEO",numPoses:1
+  });
+  say("พร้อมแล้ว กด “เปิดกล้อง” หรือเลือกคลิปวิดีโอ");
+}catch(e){say("โหลดโมเดลไม่สำเร็จ ตรวจสอบอินเทอร์เน็ตแล้วรีเฟรชหน้า");}
+</script>
+</body>
+</html>
